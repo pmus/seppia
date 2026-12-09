@@ -24,6 +24,7 @@ enum class Support : uint8_t {
 
 enum class Preset : uint8_t {
     auto_pick,
+    rtx_3060,
     rtx_3090,
     rtx_4090,
     rtx_5090,
@@ -32,6 +33,7 @@ enum class Preset : uint8_t {
 
 inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view, Preset>>({
     {"auto", Preset::auto_pick},
+    {"3060", Preset::rtx_3060},
     {"3090", Preset::rtx_3090},
     {"4090", Preset::rtx_4090},
     {"5090", Preset::rtx_5090},

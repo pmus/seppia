@@ -20,6 +20,13 @@ constexpr std::size_t slide_bias_1024_bytes(const ModelConfig& model) noexcept {
            sizeof(uint16_t);
 }
 
+// RTX 3060 12 GiB (sm_86, 28 SM): тензорных ядер вдвое меньше, кэш L2 3 MiB,
+// шина памяти 360 GB/s. Пресет подобран замерами prefill на этой карте.
+bool matches_rtx_3060(const Facts& f) noexcept {
+    return f.cc() == 86 && f.vram_bytes >= 10 * k_gib && f.vram_bytes <= 14 * k_gib &&
+           f.sms >= 24 && f.sms <= 34;
+}
+
 bool matches_rtx_3090(const Facts& f) noexcept {
     return f.cc() == 86 && f.vram_bytes >= 20 * k_gib && f.vram_bytes <= 28 * k_gib &&
            f.sms >= 78 && f.sms <= 86;
@@ -36,6 +43,7 @@ bool matches_rtx_5090(const Facts& f) noexcept {
 }
 
 std::optional<Preset> detect_preset(const Facts& f) noexcept {
+    if (matches_rtx_3060(f)) return Preset::rtx_3060;
     if (matches_rtx_3090(f)) return Preset::rtx_3090;
     if (matches_rtx_4090(f)) return Preset::rtx_4090;
     if (matches_rtx_5090(f)) return Preset::rtx_5090;
@@ -95,6 +103,32 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
     p.precision.paths = default_paths(facts, model);
 
     switch (preset) {
+        case Preset::rtx_3060:
+            // 12 GiB VRAM, 28 SM, 3 MiB L2: плотные веса в int8 (fp8 на sm_86 нет),
+            // KV seal2 — самый дешёвый формат, который держит 131k на 12 GiB.
+            p.precision.dense = weights::DenseFormat::int8;
+            p.precision.kv = kv::Format::seal2;
+            // ВНИМАНИЕ: на qwen4 (kH=2048, kI=512, experts=256) с форматами
+            // iq4_xs/q4_k/q5_k ветка moe_down в down.cu жёстко ставит use_split=false,
+            // поэтому moe_down_* на этой модели ни на что не влияет. Оставлено split_k
+            // как безвредный дефолт для прочих форматов.
+            p.precision.paths.moe_down_nvfp4 = MoeDownPath::split_k;
+            p.precision.paths.moe_down_mxfp8 = MoeDownPath::split_k;
+            // sm_86: cuBLASLt-эвристика. pinned-алгоритм всё равно включается сам через
+            // pick_sm86_int8_pin() -> want_pinned, пресет на это не влияет.
+            p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
+            // 3 MiB L2 << 84 MiB, нужных для sliding 1024 -> только цельный чанк.
+            p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
+            p.ctx = CtxLimit{CtxMode::auto_fit, 131072};
+            // Замерено на этой карте: 5120 tok/chunk даёт 2287 tok/s против
+            // 1823 на дефолтных 2048 (+25%), а 8192 стабильно падает в OOM.
+            p.prefill_chunk_tokens = 5120;
+            // DFlash2 — единственный драфтер, чьи веса есть под эту модель.
+            p.drafter = draft::Kind::dflash2;
+            p.is_embed_host = true;
+            p.has_vision = false;
+            break;
+
         case Preset::rtx_3090:
             p.precision.dense = weights::DenseFormat::int8;
             p.precision.kv = kv::Format::k8v4;

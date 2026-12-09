@@ -234,6 +234,63 @@ At 12 GiB with a 32K-token prompt (`ctx=131,072`), RTX 3090 sustains **3,355 tok
   --quant kv=seal2 --embed-host --vram-budget auto --ctx 131072 --port 8003
 ```
 
+#### RTX 3060 12 GiB (`--profile 3060`)
+
+A physical 12 GiB Ampere card has half the SMs and half the L2 of a 24 GiB RTX 3090, so the
+generic `--vram-budget auto` path picks no preset at all (`untested`) and falls back to
+`prefill_chunk_tokens = 2048`. On an RTX 3060 12 GiB (28 SMs, 3 MiB L2, 360 GB/s) that leaves
+measurable throughput on the table. `--profile 3060` detects `cc == 86 && 10 GiB <= VRAM <= 14 GiB
+&& 24 <= SMs <= 34` and applies a tuned preset; `--profile auto` selects it automatically.
+
+| Setting | Value | Why |
+|---|---|---|
+| `dense` | `int8` | `fp8` requires `sm_89+` |
+| `kv` | `seal2` | cheapest format that still holds 131K on 12 GiB |
+| `ctx` | `auto_fit`, cap `131072` | fits with the 320 MiB auto-fit margin |
+| `prefill_chunk_tokens` | `5120` | measured optimum, see below |
+| `drafter` | `dflash2` | native drafter with weights for Qwen4 |
+
+Cold prefill, 68,023-token prompt, `Qwen4-35B-A3B UD-IQ4_XS`, `ctx=131072`, 0% prefix cache:
+
+| `--prefill-chunk` | Prefill | Throughput |
+|---|---:|---:|
+| `2048` (generic default) | 37.31 s | 1,823 tok/s |
+| `4096` | 30.94 s | 2,199 tok/s |
+| `4608` | 30.22 s | 2,251 tok/s |
+| **`5120` (3060 preset)** | **29.75 s** | **2,287 tok/s** |
+| `5632` | 31.59 s | 2,154 tok/s |
+| `6144` | 31.72 s | 2,144 tok/s |
+| `8192` | — | `cudaMalloc` OOM in `arena.cpp:33` |
+
+`8192` does not fit: the prefill arena cannot be allocated next to the KV cache and the 122-slot
+MoE pool on 12 GiB. `5120` is the largest chunk that still fits, and `5632` already regresses
+because the chunks stop dividing evenly.
+
+Steady state on RTX 3060 12 GiB with the preset: `122/256` MoE slots per layer (`7.81 GiB`),
+`16.70 GiB` pinned host, `11.7-11.8 GiB` VRAM used, decode `108-123 tok/s`, cold start
+`11-13 s` warm page cache / `62-178 s` cold, MoE cache hit rate `44-67%`.
+
+```bash
+./build/sm86/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --profile 3060 --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
+  --model-id qwen4 --port 8000 --host 0.0.0.0
+```
+
+**Honest scope of the win.** Against the generic default (`2048`) the preset is +24% cold prefill
+(`1,823 -> 2,260 tok/s` at 68K). Against an explicit `--prefill-chunk 5120` it is neutral: a
+100K-prompt A/B measured `2,087` vs `2,092 tok/s`. The value is that `--profile auto` no longer
+needs the flag remembered by hand, not extra throughput beyond it.
+
+`moe_down_*`, `prefill_gemm` and `l2_hints` are deliberately left at their defaults for this
+preset, because none of them can change behaviour on this target:
+
+- `moe_down_*`: `down.cu` hard-sets `use_split = false` for `kH=2048, kI=512, experts=256` with
+  `iq4_xs`/`q4_k`/`q5_k` experts, which is exactly this checkpoint.
+- `prefill_gemm`: on `sm_86` the pinned algorithm is already selected through
+  `pick_sm86_int8_pin()` -> `want_pinned`, independent of the preset.
+- `l2_hints`: `has_l2_evict_first` requires `CUDART >= 13040`; it is compiled out at 13.3, so the
+  capability is unavailable regardless of silicon.
+
 #### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU (`--kv-grow`)
 
 For coding and long-horizon reasoning where extra quant precision matters, [`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 33.8 GiB across two shards (`Q4_K`, `Q5_K`, and `Q6_K` experts plus `Q8_0` attention and shared weights) and auto-fits on a single 24 GiB GPU with no `--vram-budget` flag.
