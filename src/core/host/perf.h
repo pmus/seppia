@@ -24,7 +24,17 @@ struct Gate {
 
     void hit(bool active, const char* off_reason = nullptr, bool is_warn = true) noexcept {
         seen = true;
-        if (!active && (!off || (is_warn && !warn_off))) {
+        if (active) {
+            // Снимаем только «мягкий» отказ (is_warn=false): такой выставляется
+            // догадкой из профиля, до реального замера. Настоящий warn-отказ
+            // остаётся липким, чтобы не маскировать сломанный путь.
+            if (off && !warn_off) {
+                off = false;
+                reason = nullptr;
+            }
+            return;
+        }
+        if (!off || (is_warn && !warn_off)) {
             off = true;
             warn_off = is_warn;
             reason = off_reason ? off_reason : "unknown";
