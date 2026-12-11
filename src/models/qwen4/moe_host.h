@@ -30,10 +30,28 @@ struct Plan {
 inline constexpr std::size_t k_runtime_reserve_bytes = std::size_t{768} << 20;
 inline constexpr std::size_t k_spec_reserve_bytes = std::size_t{576} << 20;
 
+// Scratch the prefill forward pass allocates per token of the chunk:
+//   up_act  = chunk * top_k * inter  bf16
+//   moe_acc = chunk * hidden         f32
+// plus the dense dequant / q8 staging buffers, which scale with chunk * hidden.
+// For Qwen4 (top_k 8, inter 512, hidden 2048) that is ~16 KiB/token; 24 KiB keeps
+// a margin for the widest path we dispatch.
+inline constexpr std::size_t k_prefill_scratch_bytes_per_token = std::size_t{24} << 10;
+
+// The expert-cache plan used to reserve a flat runtime byte count and ignore the
+// prefill scratch entirely. `--vram-budget auto` then filled every free byte with
+// expert slots, so any chunk above the preset default died on the first large
+// prompt: either at load (arena.cpp cudaMalloc) or mid-prefill
+// (dequant.cu cudaGetLastError). Reserving chunk * per_token makes the plan
+// shrink the cache instead, which is the behaviour the caller expects.
 constexpr std::size_t reserve_bytes(std::size_t non_expert_bytes, std::size_t kv_bytes,
-                                    bool has_spec) noexcept {
+                                    bool has_spec, int chunk_tokens = 0) noexcept {
+    const std::size_t scratch =
+        chunk_tokens > 0 ? static_cast<std::size_t>(chunk_tokens) *
+                               k_prefill_scratch_bytes_per_token
+                         : std::size_t{0};
     return non_expert_bytes + kv_bytes + k_runtime_reserve_bytes +
-           (has_spec ? k_spec_reserve_bytes : std::size_t{0});
+           (has_spec ? k_spec_reserve_bytes : std::size_t{0}) + scratch;
 }
 
 Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,

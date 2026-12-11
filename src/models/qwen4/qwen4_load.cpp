@@ -1586,8 +1586,9 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)
                             ? std::min(cfg.profile.ctx.tokens, k_kv_grow_init_tokens)
                             : cfg.profile.ctx.tokens;
-    const std::size_t resident_est =
-        moe_host::reserve_bytes(non_expert_bytes, kv_est_bytes(ctx_est), cfg.enable_spec);
+    const std::size_t resident_est = moe_host::reserve_bytes(
+        non_expert_bytes, kv_est_bytes(ctx_est), cfg.enable_spec,
+        cfg.profile.prefill_chunk_tokens);
 
     const int min_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
     moe_host::Plan p = moe_host::plan(layer_expert_bytes, experts, min_slots, resident_est,
@@ -1596,7 +1597,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
     if (kv_grow_active && p.cache_layers == 0 && p.host_layers == 0 &&
         !cfg.moe_host_bytes.has_value()) {
         const std::size_t full_resident_est = moe_host::reserve_bytes(
-            non_expert_bytes, kv_est_bytes(cfg.profile.ctx.tokens), cfg.enable_spec);
+            non_expert_bytes, kv_est_bytes(cfg.profile.ctx.tokens), cfg.enable_spec,
+            cfg.profile.prefill_chunk_tokens);
         const moe_host::Plan full_p =
             moe_host::plan(layer_expert_bytes, experts, min_slots, full_resident_est,
                            cfg.vram_budget_bytes, std::nullopt);
