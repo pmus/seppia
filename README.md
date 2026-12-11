@@ -327,8 +327,13 @@ the search unless the index is `00001`, and then probes `prefix-00002-of-00002.g
 directory. A missing sibling is not an error at that point — it surfaces later as a missing tensor.
 The two shards are not halves of the model: shard 1 holds all 911 tensors covering layers
 `blk.0`-`blk.40`, and shard 2 holds a single tensor, `per_layer_token_embd.weight`, the 10.73 GiB
-PLE table. That table stays mmapped and is faulted in on demand, which is why it is the only
-`.gguf` visible in `/proc/<pid>/maps` while the first shard's pages live in VRAM and host buffers.
+PLE table. That table stays mmapped and is the only `.gguf` visible in `/proc/<pid>/maps`,
+while the first shard's pages live in VRAM and host buffers. It is not read lazily in practice:
+`start_prefault()` walks every shard range and faults the whole 10.73 GiB in on a background
+thread at startup whenever RAM headroom allows, falling back to `advise_random()` plus on-demand
+faulting only when it does not. On this host the table is fully resident before the first token
+(`Rss == 10.73 GiB`, `Referenced == Rss`, 9 major faults over the process lifetime), which is why
+PLE costs 0.075 s of a 50.7 s prefill — 0.15% — rather than seconds.
 
 | Metric | Value | Where it comes from |
 |---|---:|---|
