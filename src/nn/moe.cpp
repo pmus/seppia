@@ -1,16 +1,83 @@
 #include "nn/moe.h"
 
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "kernels/dense/dense.h"
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 
 namespace seppia::nn {
 namespace {
 
 constexpr int k_prefill_stage_slots = 32;
+
+// --- phase timing (opt-in: SEPPIA_PHASE_TIMING=1) ---------------------------
+// Splits one MoE stage into "expert transfer" (cache::stage_batch, which pulls
+// expert weights from pinned host RAM over PCIe) and "compute" (the wgemm that
+// consumes them). One line per (layer, up/down). Events are read back with a
+// synchronising event query, which costs ~10 us per sync; with ~800 stages per
+// 128K prefill that is ~8 ms against a ~50 s total, i.e. under 0.02%.
+struct PhaseTimer {
+    bool on = false;
+    cudaEvent_t e0 = nullptr;
+    cudaEvent_t e1 = nullptr;
+    cudaEvent_t e2 = nullptr;
+    int seq = 0;
+    double c_first = 0.0;
+    double c_fill = 0.0;
+    double c_comp = 0.0;
+    int c_batches = 0;
+    double t_first = 0.0;
+    double t_fill = 0.0;
+    double t_comp = 0.0;
+
+    PhaseTimer() {
+        on = env::integer_or("SEPPIA_PHASE_TIMING", 0) != 0;
+        if (!on) return;
+        if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess ||
+            cudaEventCreate(&e2) != cudaSuccess) {
+            on = false;
+        }
+    }
+
+    void reset_call() noexcept {
+        c_first = 0.0;
+        c_fill = 0.0;
+        c_comp = 0.0;
+        c_batches = 0;
+    }
+
+    static double elapsed(cudaEvent_t a, cudaEvent_t b, Stream s) {
+        if (cudaEventRecord(b, s) != cudaSuccess) return 0.0;
+        if (cudaEventSynchronize(b) != cudaSuccess) return 0.0;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) return 0.0;
+        return static_cast<double>(ms);
+    }
+
+    void report(bool is_up, int tokens, int slots) noexcept {
+        t_first += c_first;
+        t_fill += c_fill;
+        t_comp += c_comp;
+        std::fprintf(stderr,
+                     "[phase] L%02d %s tok=%d slots=%d batches=%d "
+                     "first=%.3fs fill=%.3fs comp=%.3fs | "
+                     "cum first=%.2fs fill=%.2fs comp=%.2fs\n",
+                     seq / 2, is_up ? "up  " : "down", tokens, slots, c_batches,
+                     c_first / 1000.0, c_fill / 1000.0, c_comp / 1000.0, t_first / 1000.0,
+                     t_fill / 1000.0, t_comp / 1000.0);
+        ++seq;
+        reset_call();
+    }
+};
+
+PhaseTimer& phase_timer() noexcept {
+    static PhaseTimer t;
+    return t;
+}
 
 struct StageBinding {
     weights::Expert experts{};
@@ -102,15 +169,25 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
     }
 
     auto dispatch = [&](auto&& launch_fn) {
+        PhaseTimer& pt = phase_timer();
+        if (pt.on) cudaEventRecord(pt.e0, c.stream);
         launch_fn(experts, work);
+        if (pt.on) pt.c_first += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
         if (miss == nullptr || !miss->active || miss->max_misses <= 0) return;
         const int batches = math::ceil_div(miss->max_misses, stage_slots);
         for (int b = 0; b < batches; ++b) {
+            if (pt.on) cudaEventRecord(pt.e0, c.stream);
             kernels::moe::cache::stage_batch(
                 shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
                 miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
                 batch_work.tiles_n, batch_count, stage.planes, facts.sms, c.stream);
+            if (pt.on) pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+            if (pt.on) cudaEventRecord(pt.e1, c.stream);
             launch_fn(stage.experts, batch_work);
+            if (pt.on) {
+                pt.c_comp += PhaseTimer::elapsed(pt.e1, pt.e2, c.stream);
+                ++pt.c_batches;
+            }
         }
     };
 
@@ -144,6 +221,9 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
             bf16_fn(ex, in_bf16, tokens, rw, out_bf16, facts, c.stream);
         });
     }
+
+    PhaseTimer& pt = phase_timer();
+    if (pt.on && !c.is_measuring()) pt.report(is_gate_up, tokens, stage_slots);
 }
 
 }  // namespace
