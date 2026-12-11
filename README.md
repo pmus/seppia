@@ -262,9 +262,22 @@ Cold prefill, 68,023-token prompt, `Qwen4-35B-A3B UD-IQ4_XS`, `ctx=131072`, 0% p
 | `6144` | 31.72 s | 2,144 tok/s |
 | `8192` | — | `cudaMalloc` OOM in `arena.cpp:33` |
 
-`8192` does not fit: the prefill arena cannot be allocated next to the KV cache and the 122-slot
-MoE pool on 12 GiB. `5120` is the largest chunk that still fits, and `5632` already regresses
-because the chunks stop dividing evenly.
+That table was measured **before** `reserve_bytes()` accounted for the prefill scratch (commit
+`699c9b5`), so the `8192` row and the regression at `5632` describe a plan that handed the chunk's
+memory to expert slots. With the reserve in place the picture is different:
+
+```
+chunk  5120   TTFT 64.93 s   cache 116/256
+chunk 12288   TTFT 57.51 s   cache 111/256   -11.4%
+chunk 20480   TTFT 57.46 s   cache 105/256   -11.5%
+```
+
+`8192` now loads and runs, and `k_prefill_chunk_max` caps anything above it. Note that `12288`
+appears both here (running, 57.5 s) and in the later cap investigation (dying in `cudaMalloc`);
+the two were measured at different cache occupancies and have not been reconciled. `8192` is the
+only value known to be safe in every configuration. See
+[docs/RTX_3060.md](docs/RTX_3060.md) for the full sweep, the reserve arithmetic, and the
+phase-timing breakdown.
 
 Steady state on RTX 3060 12 GiB with the preset: `122/256` MoE slots per layer (`7.81 GiB`),
 `16.70 GiB` pinned host, `11.7-11.8 GiB` VRAM used, decode `108-123 tok/s`, cold start
@@ -290,6 +303,11 @@ preset, because none of them can change behaviour on this target:
   `pick_sm86_int8_pin()` -> `want_pinned`, independent of the preset.
 - `l2_hints`: `has_l2_evict_first` requires `CUDART >= 13040`; it is compiled out at 13.3, so the
   capability is unavailable regardless of silicon.
+**Quantization on 12 GiB.** `UD-IQ2_XXS` (22 GiB) vs `UD-IQ4_XS` (30 GiB) on the same 20 000-token
+corpus: ppl `4.167900` vs `4.165085`, i.e. +0.068%, inside the noise of a corpus that size. The
+gain is in the cache, not the weights: 246/256 expert slots in VRAM against 126/256, pinned host
+9.06 GiB against 16.70 GiB, hit rate 100% against 95.9%. Prefill goes from 1941-1971 tok/s to
+2473-2565 tok/s. Full numbers and the caveats: [docs/RTX_3060.md](docs/RTX_3060.md).
 
 #### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU (`--kv-grow`)
 
