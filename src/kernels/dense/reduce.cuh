@@ -253,6 +253,10 @@ void launch_dense(void (*kernel)(KArgs...), dim3 grid, int block, std::size_t sm
     if (smem_bytes > 0) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(smem_bytes)));
+        // sm_86: 100 KiB shared на SM, но дефолтный carveout ~48 KiB -> блоков на SM 1,
+        // и cooperative launch не вмещает весь grid (48 блоков при num_gates=3, k_cl=16).
+        // Просим максимум shared: 2 блока по 41 KiB влезают, cooperativа сходится.
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     }
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;

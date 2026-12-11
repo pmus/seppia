@@ -31,6 +31,7 @@ struct GateKernelArgs {
     float* ws_down;
     float* ws_ss;
     uint32_t zero_opaque;
+    int g_base;  // сдвиг номера гейта: coop-запуск по одному гейту за раз
 };
 
 template <int Cl>
@@ -65,7 +66,7 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
 #endif
 
     const int rank = static_cast<int>(blockIdx.x) % Cl;
-    const int g = static_cast<int>(blockIdx.x) / Cl;
+    const int g = static_cast<int>(blockIdx.x) / Cl + a.g_base;
     const int t = static_cast<int>(threadIdx.x);
     const int warp = t >> 5;
     const int lane = t & 31;
@@ -310,15 +311,31 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
 
 template <int M>
 void launch_gates_m(int num_gates, const GateKernelArgs& a, gpu::GatesRouterPath mode, bool use_pdl,
-                    Stream stream) {
+                    Stream stream, int sms) {
     using C = GateCfg<k_cl>;
     const dim3 grid(static_cast<unsigned>(num_gates * k_cl));
     if (mode == gpu::GatesRouterPath::cluster_reduce) {
         launch_dense(gates_fused_kernel<k_cl, M, true>, grid, C::k_nt, C::k_smem, k_cl, false,
                      use_pdl, stream, a);
     } else {
-        launch_dense(gates_fused_kernel<k_cl, M, false>, grid, C::k_nt, C::k_smem, 1, true,
-                     use_pdl, stream, a);
+        // cooperative launch требует, чтобы ВЕСЬ grid был резидентным. На 28 SM при
+        // num_gates=3 grid=48 блоков не влезает (1 блок на SM из-за 41 KiB dynamic smem),
+        // и cudaLaunchKernelEx падает с cudaErrorCooperativeLaunchTooLarge.
+        int per_sm = 0;
+        const cudaError_t occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_sm, gates_fused_kernel<k_cl, M, false>, C::k_nt, C::k_smem);
+        const int cap = (occ == cudaSuccess && per_sm > 0 ? per_sm : 1) * sms;
+        if (num_gates * k_cl <= cap) {
+            launch_dense(gates_fused_kernel<k_cl, M, false>, grid, C::k_nt, C::k_smem, 1, true,
+                         use_pdl, stream, a);
+            return;
+        }
+        for (int g = 0; g < num_gates; ++g) {
+            GateKernelArgs ag = a;
+            ag.g_base = g;
+            launch_dense(gates_fused_kernel<k_cl, M, false>, dim3(static_cast<unsigned>(k_cl)),
+                         C::k_nt, C::k_smem, 1, true, use_pdl, stream, ag);
+        }
     }
 }
 
@@ -384,6 +401,7 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
     a.ws_down = reinterpret_cast<float*>(base);
     a.ws_ss = reinterpret_cast<float*>(base + gates_down_bytes(args.m));
     a.zero_opaque = 0u;
+    a.g_base = 0;
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     if (l2_b > 0) {
@@ -391,7 +409,7 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
         return;
     }
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
-        launch_gates_m<decltype(mc)::value>(args.num_gates, a, mode, use_pdl, stream);
+        launch_gates_m<decltype(mc)::value>(args.num_gates, a, mode, use_pdl, stream, facts.sms);
     });
 }
 
