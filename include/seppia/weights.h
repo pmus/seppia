@@ -45,6 +45,7 @@ enum class Storage : uint8_t {
     iq2_s,
     iq3_xxs,
     iq3_s,
+    q2_0,
 };
 
 enum class DenseFormat : uint8_t {
@@ -104,9 +105,11 @@ enum class ExpertFormat : uint8_t {
     iq2_s,
     iq3_xxs,
     iq3_s,
+    q2_0,
 };
 
 inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view, ExpertFormat>>({
+    {"q2_0", ExpertFormat::q2_0},
     {"nvfp4", ExpertFormat::nvfp4},
     {"mxfp8", ExpertFormat::mxfp8},
     {"bf16", ExpertFormat::bf16},
@@ -239,6 +242,7 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         case Storage::iq4_xs:     qk = 256; block_bytes = 136; break;
         case Storage::mxfp4:      qk = 32;  block_bytes = 17;  break;
         case Storage::nvfp4_ggml: qk = 64;  block_bytes = 36;  break;
+        case Storage::q2_0:       qk = 64;  block_bytes = 18;  break;
         case Storage::iq1_s:      qk = 256; block_bytes = 50;  break;
         case Storage::iq1_m:      qk = 256; block_bytes = 56;  break;
         case Storage::iq2_xxs:    qk = 256; block_bytes = 66;  break;

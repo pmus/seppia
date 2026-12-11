@@ -13,6 +13,7 @@
 
 namespace seppia::kernels {
 
+inline constexpr int k_qk_q2_0 = 64;  // one fp16 scale per 64 weights, 2.25 bpw
 inline constexpr int k_qk_q4_0 = 32;
 inline constexpr int k_qk_q5_0 = 32;
 inline constexpr int k_qk_q8_0 = 32;
@@ -28,6 +29,14 @@ struct BlockQ4_0 {
     uint8_t qs[16];
 };
 static_assert(sizeof(BlockQ4_0) == 18);
+
+// Q2_0 (ggml type 42): 2-bit codes, one fp16 scale per 64 weights.
+// Byte-for-byte with block_q2_0 in ggml/src/ggml-common.h; codes map q -> (q - 1) * d.
+struct BlockQ2_0 {
+    uint16_t d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ2_0) == 18);
 
 struct BlockQ5_0 {
     uint16_t d;

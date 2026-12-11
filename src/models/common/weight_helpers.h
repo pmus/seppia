@@ -40,6 +40,7 @@ constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storag
         case weights::Storage::q5_k: return weights::ExpertFormat::q5_k;
         case weights::Storage::q6_k: return weights::ExpertFormat::q6_k;
         case weights::Storage::q8_0: return weights::ExpertFormat::q8_0;
+        case weights::Storage::q2_0: return weights::ExpertFormat::q2_0;
         case weights::Storage::iq4_xs: return weights::ExpertFormat::iq4_xs;
         case weights::Storage::iq4_nl: return weights::ExpertFormat::iq4_nl;
         case weights::Storage::mxfp4: return weights::ExpertFormat::mxfp4;

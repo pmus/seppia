@@ -341,12 +341,67 @@ void test_dequant_mxfp4() {
     SEPPIA_TEST_NEAR(f16_to_f32(k_f16_1_0), 1.0f, 0.0f);
 }
 
+// Q2_0 (ggml type 42): 64 weights per block, fp16 scale + 16 bytes of 2-bit codes,
+// value = (q - 1) * d. Reference values are hand-computed, not copied from the
+// implementation, so a reversed code order or a wrong scale fails the test.
+void test_dequant_q2_0() {
+    // One block: d = 0.5, first byte carries codes 0,1,2,3 -> -1,0,+1,+2 times d.
+    uint8_t blk[18]{};
+    store_u16_le(blk, k_f16_0_5);
+    blk[2] = 0xE4;  // codes: b0=00, b1=01, b2=10, b3=11
+
+    float out[64]{};
+    dequant_row_f32(weights::Storage::q2_0, blk, 64, out);
+
+    SEPPIA_TEST_NEAR(out[0], -0.5f, 0.0f);
+    SEPPIA_TEST_NEAR(out[1], 0.0f, 0.0f);
+    SEPPIA_TEST_NEAR(out[2], 0.5f, 0.0f);
+    SEPPIA_TEST_NEAR(out[3], 1.0f, 0.0f);
+    // Bytes 1..15 stay zero -> every code 00 -> -1 * d.
+    for (int j = 4; j < 64; ++j) SEPPIA_TEST_NEAR(out[j], -0.5f, 0.0f);
+}
+
+// Two blocks must not bleed into each other, and the second block's own scale
+// must be used: this is what a wrong block stride (18 vs 16 or 64) breaks.
+void test_dequant_q2_0_two_blocks() {
+    uint8_t blk[36]{};
+    store_u16_le(blk + 0, k_f16_0_5);    // block 0: d = 0.5
+    store_u16_le(blk + 18, k_f16_1_0);   // block 1: d = 1.0
+    blk[2] = 0xFF;                       // block 0, weights 0..3 -> +2 * 0.5 = +1.0
+    blk[18 + 2] = 0x00;                  // block 1, weights 0..3 -> -1 * 1.0 = -1.0
+
+    float out[128]{};
+    dequant_row_f32(weights::Storage::q2_0, blk, 128, out);
+
+    SEPPIA_TEST_NEAR(out[0], 1.0f, 0.0f);
+    SEPPIA_TEST_NEAR(out[1], 1.0f, 0.0f);
+    SEPPIA_TEST_NEAR(out[64], -1.0f, 0.0f);
+    SEPPIA_TEST_NEAR(out[65], -1.0f, 0.0f);
+    // Untouched bytes in block 1 stay code 00 -> -1 * 1.0.
+    SEPPIA_TEST_NEAR(out[127], -1.0f, 0.0f);
+}
+
+// storage_bytes is what sizes the expert cache from the GGUF metadata; it has to
+// agree with the on-disk block layout or the cache is planned against a wrong figure.
+void test_q2_0_storage_bytes() {
+    SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q2_0, 64).value(), std::size_t{18});
+    SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q2_0, 256).value(), std::size_t{72});
+    SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q2_0, 2048).value(), std::size_t{576});
+    // 2.25 bpw: Q2_0 must be denser than Q4_K (4.5) and thicker than IQ2_XXS (2.0625).
+    const auto q20 = weights::storage_bytes(weights::Storage::q2_0, 2048).value();
+    const auto iq2 = weights::storage_bytes(weights::Storage::iq2_xxs, 2048).value();
+    SEPPIA_TEST_CHECK(q20 * 1000 > iq2 * 1090);  // > +9%
+    SEPPIA_TEST_CHECK(q20 * 1000 < iq2 * 1100);  // < +10%
+}
+
 void test_error_paths() {
     uint8_t buf[64]{};
     float out[64]{};
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_0, nullptr, 32, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_0, buf, 30, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q4_k, buf, 128, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q2_0, buf, 32, out);, std::invalid_argument);
+    SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::q2_0, buf, 100, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(dequant_row_f32(weights::Storage::bf16, buf, 32, out);, std::invalid_argument);
     SEPPIA_TEST_THROWS(reorder_nvfp4_row(buf, 32, buf, buf);, std::invalid_argument);
     SEPPIA_TEST_THROWS(reorder_nvfp4_row(nullptr, 64, buf, buf);, std::invalid_argument);
@@ -369,6 +424,9 @@ int main() {
     test_dequant_q6_k();
     test_dequant_iq4_nl_and_xs();
     test_dequant_mxfp4();
+    test_dequant_q2_0();
+    test_dequant_q2_0_two_blocks();
+    test_q2_0_storage_bytes();
     test_error_paths();
         });
 }

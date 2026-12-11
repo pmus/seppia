@@ -784,6 +784,7 @@ __host__ __device__ constexpr int expert_block_qk(weights::ExpertFormat fmt) noe
         case weights::ExpertFormat::q5_k:   return 256;
         case weights::ExpertFormat::q6_k:   return 256;
         case weights::ExpertFormat::iq4_nl: return 32;
+        case weights::ExpertFormat::q2_0:   return 64;
         case weights::ExpertFormat::iq4_xs: return 256;
         case weights::ExpertFormat::mxfp4:  return 32;
         case weights::ExpertFormat::exl3:   return 128;
@@ -813,6 +814,7 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(weights::ExpertFormat
         case weights::ExpertFormat::q4_k:   return (c / 256) * sizeof(BlockQ4_K);
         case weights::ExpertFormat::q5_k:   return (c / 256) * sizeof(BlockQ5_K);
         case weights::ExpertFormat::q6_k:   return (c / 256) * sizeof(BlockQ6_K);
+        case weights::ExpertFormat::q2_0:   return (c / 64) * sizeof(BlockQ2_0);
         case weights::ExpertFormat::iq4_nl: return (c / 32) * sizeof(BlockIQ4_NL);
         case weights::ExpertFormat::iq4_xs: return (c / 256) * sizeof(BlockIQ4_XS);
         case weights::ExpertFormat::mxfp4:  return (c / 32) * sizeof(BlockMXFP4);
@@ -1099,6 +1101,19 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
                     const auto gv = static_cast<int8_t>((g >> (8 * j)) & 0xFFu);
                     vals[8 * l + j] = dl * (static_cast<float>(gv) + delta[l]);
                 }
+            }
+        } else if constexpr (k_fmt == weights::ExpertFormat::q2_0) {
+            // Q2_0: блок 64 элемента = fp16 scale + 16 байт кодов (2 бита на вес).
+            // val = (q - 1) * d, где q = 00->-1, 01->0, 10->+1, 11->+2 (ggml dequantize_row_q2_0).
+            const uint8_t* blk = row_data +
+                                 static_cast<std::size_t>(chunk32 >> 1) * sizeof(BlockQ2_0);
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t* qs = blk + 2 + 8 * (chunk32 & 1);
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const uint8_t byte = qs[j >> 2];
+                const int q = (byte >> ((j & 3) * 2)) & 0x03;
+                vals[j] = static_cast<float>(q - 1) * d;
             }
         }
 #pragma unroll
@@ -2673,6 +2688,7 @@ inline void dispatch_expert_format(weights::ExpertFormat fmt, Fn&& fn) {
         case weights::ExpertFormat::iq4_nl: fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_nl>{}); return;
         case weights::ExpertFormat::iq4_xs: fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq4_xs>{}); return;
         case weights::ExpertFormat::mxfp4:  fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::mxfp4>{}); return;
+        case weights::ExpertFormat::q2_0:    fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::q2_0>{}); return;
         case weights::ExpertFormat::iq1_s:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq1_s>{}); return;
         case weights::ExpertFormat::iq1_m:   fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq1_m>{}); return;
         case weights::ExpertFormat::iq2_xxs: fn(std::integral_constant<weights::ExpertFormat, weights::ExpertFormat::iq2_xxs>{}); return;
