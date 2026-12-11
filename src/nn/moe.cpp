@@ -315,8 +315,10 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
                 batch_work.tiles_n, batch_count, stage.planes, facts.sms, c.stream);
             if (pt.on) {
-                pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
-                pt.c_copy += pt.c_fill;   // serial: the wait is the copy
+                // c_fill is cumulative, so add the delta, not the running total.
+                const double dt = PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+                pt.c_fill += dt;
+                pt.c_copy += dt;   // serial: the wait is the copy
             }
             if (pt.on) cudaEventRecord(pt.e1, c.stream);
             launch_fn(stage.experts, batch_work);
