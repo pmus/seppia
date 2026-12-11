@@ -306,8 +306,9 @@ preset, because none of them can change behaviour on this target:
 **Quantization on 12 GiB.** `UD-IQ2_XXS` (22 GiB) vs `UD-IQ4_XS` (30 GiB) on the same 20 000-token
 corpus: ppl `4.167900` vs `4.165085`, i.e. +0.068%, inside the noise of a corpus that size. The
 gain is in the cache, not the weights: 246/256 expert slots in VRAM against 126/256, pinned host
-9.06 GiB against 16.70 GiB, hit rate 100% against 95.9%. Prefill goes from 1941-1971 tok/s to
-2473-2565 tok/s. Full numbers and the caveats: [docs/RTX_3060.md](docs/RTX_3060.md).
+9.06 GiB against 16.70 GiB, hit rate 100% against 95.9%. On one 79K prompt the quant is worth about
++9% prefill and the larger chunk about +6% on top, roughly +15% together. Full numbers, the
+decomposition and the caveats: [docs/RTX_3060.md](docs/RTX_3060.md).
 
 #### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU (`--kv-grow`)
 
