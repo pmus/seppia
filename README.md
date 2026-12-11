@@ -310,6 +310,101 @@ gain is in the cache, not the weights: 246/256 expert slots in VRAM against 126/
 +9% prefill and the larger chunk about +6% on top, roughly +15% together. Full numbers, the
 decomposition and the caveats: [docs/RTX_3060.md](docs/RTX_3060.md).
 
+#### Measured: 2,525 tok/s Cold Prefill on a 12 GiB RTX 3060
+
+A 35B-parameter MoE running a 126K-token prompt on a card that costs less than the model's
+4-bit weights is the interesting case, so here is the full number set rather than a headline.
+Configuration:
+
+```
+Qwen4-35B-A3B UD-IQ2_XXS (22 GiB, 2 shards)   --prefill-chunk 8192
+--ctx 131072   --quant kv=seal2   --drafter dflash2   --embed-host   --vram-budget auto
+```
+
+| Metric | Value | Where it comes from |
+|---|---:|---|
+| Prompt | 125,872 tokens | `usage.prompt_tokens` |
+| **Cold prefill** | **49.85 s → 2,525 tok/s** | server line, `prefill=` |
+| Client wall (TTFT + 128 decoded) | 51.52 s → 2,443 tok/s | measured end to end |
+| Time to first token | 49.86 s | `ttft_s=` |
+| **Decode** | **87.5 tok/s** | `tok_s=` (128 tok in 1.451 s = 88.2 raw) |
+| MoE slots in VRAM | 226 / 256 at start, 207 / 256 after 128K of `kv-grow` | startup and `kv-grow` lines |
+| MoE cache hit rate | 83.6% (132,822 hits, 25,971 misses) | reset summary |
+| VRAM | 11.78 / 12.29 GiB | `nvidia-smi` |
+| Pinned host RAM | 9.06 GiB | startup line |
+
+The two throughput figures are independent: the first is the engine timing itself, the second is
+what a client sees including decode and HTTP. They agree to 3.3%, and the gap is exactly the 1.45 s
+of decode, which is what it should be.
+
+#### The recipe, in the order the steps mattered
+
+**1. Quantization is the lever, not a compromise.** `UD-IQ2_XXS` is 22 GiB against 30 GiB for
+`UD-IQ4_XS`. That 8 GiB does not go to weights — it goes to the expert cache: 226 slots of 256 in
+VRAM instead of 120, and pinned host drops from 16.70 GiB to 9.06 GiB. On a 20 000-token corpus
+the quality cost is `ppl 4.165085 -> 4.167900`, i.e. **+0.068%**, which is inside the noise of a
+corpus that size. Measured on one 79K prompt, the quant alone is worth about +9% prefill.
+
+**2. A large prefill chunk is only safe after `reserve_bytes()` learned about the scratch.**
+Commit `699c9b5` made the expert-cache plan subtract `chunk_tokens * per_token` from the VRAM
+budget, so a big chunk shrinks the cache instead of colliding with it. Before that, `8192` died in
+`cudaMalloc`; now it runs. Chunk `8192` over `5120` is worth about +6% on the same prompt.
+
+**3. Measure the phases before touching anything.** `SEPPIA_PHASE_TIMING=1` covers the MoE stage
+only, so it answers "how much is MoE" and nothing else. An `nsys` capture answers the rest. On the
+128K prompt the prefill window is 50.7 s with the GPU busy 99.4% of it:
+
+```
+attention        13.74 s   27.1%   (gqa_prefill_sparse_tc 9.84 s)
+MoE wgemm        13.64 s   26.9%
+dense GEMM       10.20 s   20.1%
+GDN (recurrent)   4.24 s    8.4%
+hyper-connections 2.84 s    5.6%
+dense dequant     2.17 s    4.3%
+MoE stage_fill    2.02 s    4.0%   (PCIe copy of missed experts)
+```
+
+That map is what stops the guessing. On `IQ4_XS` the same capture showed `stage_fill` at 25.1% and
+`wgemm` at 11.9%; on `IQ2_XXS` they invert to 4.0% and 26.9%. The PCIe problem is not solved, it is
+made irrelevant by moving the experts into VRAM — and what remains is arithmetic.
+
+**4. Know when the knob space is empty.** Six configurations, same 128K prompt, one run each:
+
+| Configuration | Prefill | vs base |
+|---|---:|---:|
+| `--prefill-chunk 8192` (shipping) | 51.18 s | — |
+| `--prefill-chunk 12288` | 51.12 s | −0.1% |
+| `--prefill-chunk 16384` | 51.33 s | +0.3% |
+| `SEPPIA_MOE_DBLBUF=1` | 51.24 s | +0.1% |
+| `SEPPIA_PREFILL_SCRATCH_KIB=24` | **HTTP 500** | — |
+
+The spread across every working config is 0.4%. There is nothing left in the configuration space
+for this prompt; further gains need kernel work, not flags. Do not lower
+`SEPPIA_PREFILL_SCRATCH_KIB` — at `24` the server starts, reports a *larger* cache (232 slots), and
+then fails the first real prefill, because the reserve it gave back to the cache was the reserve the
+chunk actually needed.
+
+**5. Restart the service after every build.** A rebuilt binary at the same path does not replace a
+running process: an earlier session spent hours measuring an engine whose fixes were never loaded,
+because the service had been up for 7 h 13 min. Compare the inode of `/proc/<pid>/exe` against the
+file on disk, and `md5` both.
+
+#### What this does not claim
+
+- **The window is the prompt, not the card.** 128K prefill at 2,525 tok/s and 87.5 tok/s decode on
+  one 12 GiB consumer card is the result; nothing here implies the same for a different checkpoint,
+  a different quant, or a batch larger than one request.
+- **`--profile 3060` is not the win.** The preset is worth +24% over the generic default of `2048`,
+  and is neutral against an explicit `--prefill-chunk 5120`. Its value is that `--profile auto`
+  picks it without anyone remembering a flag.
+- **`attention` and `wgemm` remain untouched at 27% and 27%.** Both need kernel changes; on this
+  card `l2_hints`, PDL and block-scaled MMA are all unavailable (`sm_86`), so the usual escape
+  hatches are closed.
+- **25,971 misses are structural, not a bug.** With `top_k=8` of 256 experts and an 8192-token
+  chunk, the routing touches all 256 experts per layer, while only 207-225 fit. `(256 - 214) * 40
+  layers * 16 chunks = 26,880` against 25,971 measured — the hit rate is the cache occupancy, to
+  the tenth of a percent.
+
 #### Higher-Precision Quant: `UD-Q4_K_XL` on One 24 GiB GPU (`--kv-grow`)
 
 For coding and long-horizon reasoning where extra quant precision matters, [`Qwen4-35B-A3B UD-Q4_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) takes 33.8 GiB across two shards (`Q4_K`, `Q5_K`, and `Q6_K` experts plus `Q8_0` attention and shared weights) and auto-fits on a single 24 GiB GPU with no `--vram-budget` flag.
