@@ -27,11 +27,13 @@ struct PhaseTimer {
     cudaEvent_t e2 = nullptr;
     int seq = 0;
     double c_first = 0.0;
-    double c_fill = 0.0;
+    double c_fill = 0.0;   // main-stream wait for the copy
+    double c_copy = 0.0;   // the copy's own duration, measured on the copy stream
     double c_comp = 0.0;
     int c_batches = 0;
     double t_first = 0.0;
     double t_fill = 0.0;
+    double t_copy = 0.0;
     double t_comp = 0.0;
 
     PhaseTimer() {
@@ -46,6 +48,7 @@ struct PhaseTimer {
     void reset_call() noexcept {
         c_first = 0.0;
         c_fill = 0.0;
+        c_copy = 0.0;
         c_comp = 0.0;
         c_batches = 0;
     }
@@ -61,14 +64,15 @@ struct PhaseTimer {
     void report(bool is_up, int tokens, int slots) noexcept {
         t_first += c_first;
         t_fill += c_fill;
+        t_copy += c_copy;
         t_comp += c_comp;
         std::fprintf(stderr,
                      "[phase] L%02d %s tok=%d slots=%d batches=%d "
-                     "first=%.3fs fill=%.3fs comp=%.3fs | "
-                     "cum first=%.2fs fill=%.2fs comp=%.2fs\n",
+                     "first=%.3fs fillwait=%.3fs copy=%.3fs comp=%.3fs | "
+                     "cum first=%.2fs fillwait=%.2fs copy=%.2fs comp=%.2fs\n",
                      seq / 2, is_up ? "up  " : "down", tokens, slots, c_batches,
-                     c_first / 1000.0, c_fill / 1000.0, c_comp / 1000.0, t_first / 1000.0,
-                     t_fill / 1000.0, t_comp / 1000.0);
+                     c_first / 1000.0, c_fill / 1000.0, c_copy / 1000.0, c_comp / 1000.0,
+                     t_first / 1000.0, t_fill / 1000.0, t_copy / 1000.0, t_comp / 1000.0);
         ++seq;
         reset_call();
     }
@@ -97,6 +101,8 @@ struct DblBufState {
     cudaStream_t s2 = nullptr;
     cudaEvent_t fill_done[2] = {nullptr, nullptr};
     cudaEvent_t comp_done[2] = {nullptr, nullptr};
+    cudaEvent_t copy_start[2] = {nullptr, nullptr};   // timing enabled
+    cudaEvent_t copy_end[2] = {nullptr, nullptr};     // timing enabled
     cudaEvent_t work_ready = nullptr;   // main stream has published the tile lists
     bool ok = false;
 
@@ -106,6 +112,9 @@ struct DblBufState {
         for (int i = 0; i < 2; ++i) {
             if (cudaEventCreateWithFlags(&fill_done[i], cudaEventDisableTiming) != cudaSuccess) return;
             if (cudaEventCreateWithFlags(&comp_done[i], cudaEventDisableTiming) != cudaSuccess) return;
+            // copy_* must report elapsed time, so no DisableTiming on these.
+            if (cudaEventCreate(&copy_start[i]) != cudaSuccess) return;
+            if (cudaEventCreate(&copy_end[i]) != cudaSuccess) return;
         }
         ok = true;
     }
@@ -248,10 +257,12 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 // half-written list and the fill reads a garbage source address.
                 cudaStreamWaitEvent(db.s2, db.work_ready, 0);
                 cudaStreamWaitEvent(db.s2, db.comp_done[k], 0);
+                if (pt.on) cudaEventRecord(db.copy_start[k], db.s2);
                 kernels::moe::cache::stage_batch(
                     shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n,
                     miss->miss_experts, miss->miss_exp_n, b * stage_slots, stage_slots,
                     wbuf[k]->tiles, wbuf[k]->tiles_n, cbuf[k], sbuf[k]->planes, facts.sms, db.s2);
+                if (pt.on) cudaEventRecord(db.copy_end[k], db.s2);
                 cudaEventRecord(db.fill_done[k], db.s2);
             };
 
@@ -272,7 +283,17 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 // TTFT, but it is not comparable with the serial path's fill.
                 if (pt.on) cudaEventRecord(pt.e0, c.stream);
                 cudaStreamWaitEvent(c.stream, db.fill_done[k], 0);
-                if (pt.on) pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+                if (pt.on) {
+                    pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+                    // copy_end[k] is complete here (we just waited on an event
+                    // recorded after it on the same stream), so reading the copy's
+                    // own duration costs nothing and does not add a sync.
+                    float copy_ms = 0.0f;
+                    if (cudaEventElapsedTime(&copy_ms, db.copy_start[k], db.copy_end[k]) ==
+                        cudaSuccess) {
+                        pt.c_copy += static_cast<double>(copy_ms);
+                    }
+                }
                 if (pt.on) cudaEventRecord(pt.e1, c.stream);
                 launch_fn(sbuf[k]->experts, *wbuf[k]);
                 cudaEventRecord(db.comp_done[k], c.stream);
@@ -293,7 +314,10 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
                 miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles,
                 batch_work.tiles_n, batch_count, stage.planes, facts.sms, c.stream);
-            if (pt.on) pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+            if (pt.on) {
+                pt.c_fill += PhaseTimer::elapsed(pt.e0, pt.e1, c.stream);
+                pt.c_copy += pt.c_fill;   // serial: the wait is the copy
+            }
             if (pt.on) cudaEventRecord(pt.e1, c.stream);
             launch_fn(stage.experts, batch_work);
             if (pt.on) {
