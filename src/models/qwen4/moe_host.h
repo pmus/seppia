@@ -41,7 +41,7 @@ inline constexpr std::size_t k_spec_reserve_bytes = std::size_t{576} << 20;
 // Prefill scratch needed per chunk token (rows of up_act/q8 codes + moe_acc).
 // The plan subtracts this from the VRAM budget before sizing the expert cache,
 // which is what lets a large prefill chunk coexist with the cache.
-inline constexpr std::size_t k_prefill_scratch_bytes_per_token = std::size_t{24} << 10;
+inline constexpr std::size_t k_prefill_scratch_bytes_per_token = std::size_t{48} << 10;
 
 // The expert-cache plan used to reserve a flat runtime byte count and ignore the
 // prefill scratch entirely. `--vram-budget auto` then filled every free byte with
@@ -52,7 +52,7 @@ inline constexpr std::size_t k_prefill_scratch_bytes_per_token = std::size_t{24}
 constexpr std::size_t reserve_bytes(std::size_t non_expert_bytes, std::size_t kv_bytes,
                                     bool has_spec, int chunk_tokens = 0) noexcept {
     const std::size_t per_token =
-        static_cast<std::size_t>(env::integer_or("SEPPIA_PREFILL_SCRATCH_KIB", 24)) << 10;
+        static_cast<std::size_t>(env::integer_or("SEPPIA_PREFILL_SCRATCH_KIB", 48)) << 10;
     const std::size_t scratch =
         chunk_tokens > 0
             ? static_cast<std::size_t>(chunk_tokens) * per_token

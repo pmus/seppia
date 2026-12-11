@@ -44,6 +44,13 @@
 
 namespace seppia::models::qwen4 {
 
+// Upper bound on the prefill chunk. Raising this to 32768 and running a sweep
+// settled what it is: a real memory limit, not an artificial one. At chunk
+// 12288/16384/24576 the loader dies in arena.cpp cudaMalloc, and at 8192 with
+// the reserve sized for 8192 it dies later in cuBLASLt (cublasLtCreate status
+// 3). Only 8192 fits on 12 GiB once the expert cache, KV and the prefill
+// scratch are all resident. Values above it are clamped here, so --prefill-chunk
+// beyond 8192 is a no-op rather than a crash.
 inline constexpr int k_prefill_chunk_max = 8192;
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
