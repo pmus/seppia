@@ -321,6 +321,15 @@ Qwen4-35B-A3B UD-IQ2_XXS (22 GiB, 2 shards)   --prefill-chunk 8192
 --ctx 131072   --quant kv=seal2   --drafter dflash2   --embed-host   --vram-budget auto
 ```
 
+Pass only the first shard; the second is found automatically. `discover_split_gguf_siblings()`
+in `src/core/host/checkpoint.cpp` parses `-NNNNN-of-TOTAL` out of the file name, refuses to start
+the search unless the index is `00001`, and then probes `prefix-00002-of-00002.gguf` in the same
+directory. A missing sibling is not an error at that point — it surfaces later as a missing tensor.
+The two shards are not halves of the model: shard 1 holds all 911 tensors covering layers
+`blk.0`-`blk.40`, and shard 2 holds a single tensor, `per_layer_token_embd.weight`, the 10.73 GiB
+PLE table. That table stays mmapped and is faulted in on demand, which is why it is the only
+`.gguf` visible in `/proc/<pid>/maps` while the first shard's pages live in VRAM and host buffers.
+
 | Metric | Value | Where it comes from |
 |---|---:|---|
 | Prompt | 125,872 tokens | `usage.prompt_tokens` |
