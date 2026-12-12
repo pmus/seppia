@@ -1850,17 +1850,26 @@ void run_wgemm_q8(const void* codes, weights::ExpertFormat fmt, weights::GateUpL
     const int tile_m_heur =
         (tr == 32) ? 32 : ((avg_pairs > 32 && fast_smem_fits(facts, smem128)) ? 128 : 64);
     int tile_m = tile_m_heur;
-    // A/B override: SEPPIA_WGEMM_TILE_M={0|32|64|128}. 0 (default) keeps the heuristic
-    // above untouched, so behaviour is unchanged unless the variable is set. Values that
-    // do not fit this shape/format fall back to the heuristic rather than failing.
+    // SEPPIA_WGEMM_TILE_M: unset (or 0) means AUTO -- the heuristic above decides, per
+    // mode. An explicit 32/64/128 is a hard override for BOTH modes, `down` included;
+    // that is what makes a down-only A/B possible at all.
+    // 0 is deliberately treated as AUTO rather than as a literal tile: launch_wgemm_q8_tile
+    // only instantiates 32/64/128 and maps anything else to 128, so forcing 0 would
+    // silently mean 128 instead of failing. A value whose shared-memory footprint does not
+    // fit this shape/format is refused (the launch would otherwise fail) and the log says so.
     {
         static const int env_tile = [] {
             const char* v = std::getenv("SEPPIA_WGEMM_TILE_M");
-            return v != nullptr ? std::atoi(v) : 0;
+            return v != nullptr ? std::atoi(v) : -1;  // -1 = unset = auto
         }();
+        bool env_refused = false;
         if (env_tile == 32 || env_tile == 64 || env_tile == 128) {
             const bool fits = env_tile != 128 || fast_smem_fits(facts, smem128);
-            if (fits) tile_m = env_tile;
+            if (fits) {
+                tile_m = env_tile;
+            } else {
+                env_refused = true;
+            }
         }
         static const bool stats = [] {
             const char* v = std::getenv("SEPPIA_WGEMM_STATS");
@@ -1872,10 +1881,11 @@ void run_wgemm_q8(const void* codes, weights::ExpertFormat fmt, weights::GateUpL
         if (stats && fi >= 0 && fi < 24 && !logged[mi][fi]) {
             logged[mi][fi] = true;
             std::fprintf(stderr,
-                         "seppia[wgemm]: mode=%s fmt=%d tile_m=%d (heur=%d env=%d) avg_pairs=%d "
-                         "tokens=%d smem=%d\n",
-                         k_is_up ? "up" : "down", fi, tile_m, tile_m_heur, env_tile, avg_pairs,
-                         tokens, wgemm_q8_smem_bytes(tile_m, fmt));
+                         "seppia[wgemm]: mode=%s fmt=%d tile_m=%d (heur=%d env=%d refused=%d) "
+                         "avg_pairs=%d tokens=%d smem=%d\n",
+                         k_is_up ? "up" : "down", fi, tile_m, tile_m_heur, env_tile,
+                         env_refused ? 1 : 0, avg_pairs, tokens,
+                         wgemm_q8_smem_bytes(tile_m, fmt));
         }
     }
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
