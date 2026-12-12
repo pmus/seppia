@@ -57,6 +57,35 @@ Expected: unknown until step 2. If 2 blocks/SM lands without spilling, the
 latency-hiding gain is real but bounded by memory traffic per tile; a 10-20%
 improvement on the down half would be **1-2% of prefill**. Not a promise.
 
+### Step 2 result (2026-12-12 03:32, one run per config)
+
+`SEPPIA_WGEMM_TILE_M` sweep on the real prompt, same binary, `--prefill-chunk 8192`:
+
+| tile_m | prefill | tok/s | vs heuristic |
+|---:|---:|---:|---:|
+| 0 (heuristic: up=128, down=64) | 51.111 s | 2446 | — |
+| 32 | 56.259 s | 2224 | **+10.1% slower** |
+| 64 | 53.049 s | 2358 | **+3.8% slower** |
+| 128 | 50.770 s | 2463 | −0.67% faster |
+
+Read this as two findings, only one of which is solid:
+
+1. **The tunable matters a lot, and the heuristic is already near-optimal.**
+   `32` and `64` are 10% and 3.8% slower — far outside noise, so the choice is
+   real work, not a footnote.
+2. **The 0.67% win from `128` is NOT established.** One run per config, and the
+   six-config sweep on the same host showed a 0.4% spread between identical
+   settings. 0.34 s needs repeats before it can be claimed.
+
+Whether `down` actually receives `tile_m=128` under the override is also
+unverified: a rough smem estimate says it does not fit (102 KiB vs a 99 KiB
+limit), but the profile shows `up` running at 70 KiB with `tile_m=128`, so that
+estimate is wrong and proves nothing. A one-line log of the chosen `tile_m`
+per mode would settle it, and is cheaper than another nsys capture.
+
+**Next step for P1:** repeat `0` vs `128` three times each before any number
+goes into `docs/RTX_3060.md`, and add the `tile_m` log line.
+
 Risk: register pressure causes spills -> slower. Reverted by the env default.
 
 ## P2 — `tile_m` from the routing distribution, not the batch size
