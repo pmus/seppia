@@ -411,9 +411,12 @@ file on disk, and `md5` both.
 - **`--profile 3060` is not the win.** The preset is worth +24% over the generic default of `2048`,
   and is neutral against an explicit `--prefill-chunk 5120`. Its value is that `--profile auto`
   picks it without anyone remembering a flag.
-- **`attention` and `wgemm` remain untouched at 27% and 27%.** Both need kernel changes; on this
-  card `l2_hints`, PDL and block-scaled MMA are all unavailable (`sm_86`), so the usual escape
-  hatches are closed.
+- **`attention` and `wgemm` remain untouched at 27% and 27%.** Both need kernel work, not flags;
+  the plan and the measured occupancy numbers are in [docs/OPTIMIZATION_PLAN.md](docs/OPTIMIZATION_PLAN.md).
+  Block-scaled MMA (`cc >= 120`) and PDL (`cc >= 90`) are genuinely closed on `sm_86`. `l2_hints`
+  is a different case: it is gated on the **CUDA toolkit**, not the card — `src/kernels/common/l2.cuh`
+  requires `__CUDACC_VER_MINOR__ >= 4` inside CUDA 13, and this build uses 13.3, so the hint path
+  compiles out on every GPU. The runtime message `requires sm_89+` is misleading.
 - **25,971 misses are structural, not a bug.** With `top_k=8` of 256 experts and an 8192-token
   chunk, the routing touches all 256 experts per layer, while only 207-225 fit. `(256 - 214) * 40
   layers * 16 chunks = 26,880` against 25,971 measured — the hit rate is the cache occupancy, to

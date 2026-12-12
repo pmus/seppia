@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1840,8 +1841,21 @@ void run_wgemm_q8(const void* codes, weights::ExpertFormat fmt, weights::GateUpL
 
     const int avg_pairs = (tokens * s.top_k + s.experts - 1) / s.experts;
     const int smem128 = wgemm_q8_smem_bytes(128, fmt);
-    const int tile_m =
+    int tile_m =
         (tr == 32) ? 32 : ((k_is_up && avg_pairs > 32 && fast_smem_fits(facts, smem128)) ? 128 : 64);
+    // A/B override: SEPPIA_WGEMM_TILE_M={0|32|64|128}. 0 (default) keeps the heuristic
+    // above untouched, so behaviour is unchanged unless the variable is set. Values that
+    // do not fit this shape/format fall back to the heuristic rather than failing.
+    {
+        static const int env_tile = [] {
+            const char* v = std::getenv("SEPPIA_WGEMM_TILE_M");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (env_tile == 32 || env_tile == 64 || env_tile == 128) {
+            const bool fits = env_tile != 128 || fast_smem_fits(facts, smem128);
+            if (fits) tile_m = env_tile;
+        }
+    }
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
                         reinterpret_cast<const float2*>(a_ds), work, out_bf16, s.hidden, s.inter, k};
 
