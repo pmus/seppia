@@ -310,6 +310,56 @@ gain is in the cache, not the weights: 246/256 expert slots in VRAM against 126/
 +9% prefill and the larger chunk about +6% on top, roughly +15% together. Full numbers, the
 decomposition and the caveats: [docs/RTX_3060.md](docs/RTX_3060.md).
 
+#### Abliterated vs. standard weights: same speed on `sm_86`
+
+An abliterated checkpoint and the stock one differ in the weights that point the refusal
+direction away from the model's output, so the natural question is whether the edit costs
+throughput. On `sm_86` it does not: the two checkpoints have the same tensor layout, so the
+kernel mix, the expert routing and the cache occupancy behave the same way.
+
+Two checkpoints were available, and they differ in more than abliteration, which is exactly why
+the comparison is worth writing down:
+
+| | `unsloth` `UD-IQ2_XXS` | `huihui` `UD-IQ2_XXS` (abliterated) |
+|---|---|---|
+| Shard 1 | 11,876,524,128 B | 11,876,524,128 B |
+| Prefill, 3,462 tok | 2.408 s · 1,437.5 tok/s | 2.373 s · 1,458.7 tok/s |
+| Prefill, 60,452 tok | 23.039 s · 2,623.9 tok/s | 23.207 s · 2,604.8 tok/s |
+| Prefill, 125,872 tok | 50.546 s · 2,490.3 tok/s | 50.669 s · 2,484.2 tok/s |
+| Decode, 256 tok | 3.415 s · 75.0 tok/s | 3.517 s · 72.8 tok/s |
+| Accept, decode | 0.53 / step | 0.51 / step |
+
+Same binary (commit `ae443e2`), same flags, `9,308 MiB` of experts per checkpoint, shard 2 shared.
+The deltas are `+1.5% / -0.7% / -0.2% / -2.9%`: signs differ between prompt sizes, which is what
+noise looks like, and the magnitudes are inside the 0.4-3% spread measured across repeated runs of
+a single checkpoint. **Abliteration is free on this target.** It is also not worth chasing as a
+speed lever: the differences in the table above come from the tensor mix, not from the refusal
+edit, and none of them moves the expert cache.
+
+A second check tested a heavier change of the same kind — a different quantizer and a different
+fine-tune of the same base model, `GSQ-RCO IQ2_S` (`13.39 GB`, 911 tensors, `qwen4exp`):
+
+| Metric | `UD-IQ2_XXS` | `GSQ-RCO IQ2_S` | Delta |
+|---|---:|---:|---:|
+| Prefill, 3,462 tok | 1,662 tok/s | 1,632 tok/s | −1.8% |
+| Prefill, 60,452 tok | 2,658 tok/s | 2,564 tok/s | −3.5% |
+| Prefill, 125,872 tok | 2,506 tok/s | 2,438 tok/s | −2.7% |
+| Decode, 256 tok | 76.8 tok/s | 79.8 tok/s | +3.9% |
+| MoE slots at start | 226 / 256 · 7.75 GiB | 209 / 256 · 7.72 GiB | −17 slots |
+| Pinned host RAM | 9.06 GiB | 10.46 GiB | +1.4 GiB |
+| VRAM | 11,753 MiB | 11,703 MiB | −50 MiB |
+
+Here the signs are consistent and the cause is visible: the `IQ2_S` checkpoint is `1.5 GB` larger
+in shard 1, and the dense tensors that run once per prompt are read in full, so prefill pays for
+the extra bytes. The experts are packed tighter, so decode is marginally cheaper per token. The
+17 lost slots do not turn into misses, because the same bytes moved to pinned host RAM — the
+expert is read over PCIe instead of missing the cache entirely. `3.9%` of decode does not pay for
+`2.7%` of 128K prefill, so the `IQ2_XXS` checkpoint stays in production.
+
+Reference point, same card and flags, on the production checkpoint: `125,872` tokens →
+`50.535 s` TTFT, `2,491 tok/s` cold prefill, `207/256` slots after `kv-grow` to 128K,
+`11,753 MiB` VRAM at load, 5 tokens decoded at `34.7 tok/s`.
+
 #### Measured: 2,525 tok/s Cold Prefill on a 12 GiB RTX 3060
 
 A 35B-parameter MoE running a 126K-token prompt on a card that costs less than the model's
