@@ -86,6 +86,52 @@ per mode would settle it, and is cheaper than another nsys capture.
 **Next step for P1:** repeat `0` vs `128` three times each before any number
 goes into `docs/RTX_3060.md`, and add the `tile_m` log line.
 
+### P1 closed (2026-12-12 05:32): `down` does get 128
+
+`SEPPIA_WGEMM_STATS=1` now prints the chosen `tile_m` once per (mode, format).
+Six runs on the real prompt, three per arm, all with the log on:
+
+| run | env | up | down | smem | prefill |
+|---|---|---|---|---|---|
+| rep1 | 0 | 128 | **128** | 71,680 | 50.502 s |
+| rep1 | 128 | 128 | 128 | 71,680 | 50.676 s |
+| rep2 | 0 | 128 | **128** | 71,680 | 50.719 s |
+| rep2 | 128 | 128 | 128 | 71,680 | 50.771 s |
+| rep3 | 0 | 128 | **128** | 71,680 | 50.791 s |
+| rep3 | 128 | 128 | 128 | 71,680 | 50.771 s |
+
+`down` reaches `tile_m=128` in **every** run, including the `env=0` arm, because
+the heuristic itself now returns 128 there — that is the change from `f73ef7c`.
+The A/B is therefore degenerate: both arms run the same configuration, and the
+0.13% spread between them is noise, exactly as expected.
+
+This run neither confirms nor refutes the 1.14% below; that number comes from
+the earlier `ab3` sweep, taken with the older binary where `heur` still chose
+`down=64`.
+
+Control that the log is honest — `SEPPIA_WGEMM_TILE_M=64` must show 64:
+
+```
+mode=up   fmt=17 tile_m=64 (heur=128 env=64) smem=51200
+mode=down fmt=18 tile_m=64 (heur=128 env=64) smem=51200
+prefill = 52.603 s
+```
+
+It does: `env` overrides `heur`, `smem` drops to 51,200, and the result is 3.7%
+slower, consistent with the earlier 3.8% for `tile_m=64`.
+
+Consolidated picture:
+
+| up | down | prefill |
+|---:|---:|---:|
+| 128 | 128 | 50.67 s (current default) |
+| 128 | 64 | 51.31 s (old default, −1.14%) |
+| 64 | 64 | 52.60 s (−3.7%) |
+
+To isolate `down` again on this binary a `down`-only override is needed; a
+global `SEPPIA_WGEMM_TILE_M` moves both halves, so it cannot reproduce the old
+comparison.
+
 Risk: register pressure causes spills -> slower. Reverted by the env default.
 
 ## P2 — `tile_m` from the routing distribution, not the batch size
